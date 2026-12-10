@@ -1,6 +1,17 @@
-# ui.py — Gift Card Manager (Опция A: Functions + SheetStub) + Smart Flow + Mark Used (в таб "Използвай")
-# UI на български. Работи без Google чрез SheetStub, но използва реалните Functions/*.
-# После за Google: само сменяш self.sheet = SheetStub() -> self.sheet = get_google_sheet()
+# ui.py — Gift Card Manager (Functions + Google Sheet via config) + Smart Flow + Mark Used (в таб "Използвай")
+# UI на български. Работи в 2 режима:
+#   - mode=google: ползва истински Google worksheet (gspread)
+#   - mode=stub: ползва локален SheetStub (за тест)
+#
+# config.json (пример):
+# {
+#   "mode": "google",
+#   "credentials_file": "credentials.json",
+#   "spreadsheet_id": "PASTE_ID",
+#   "worksheet_name": "Sheet1",
+#   "expiry_days_fallback": 365,
+#   "has_header_row": true
+# }
 
 from __future__ import annotations
 
@@ -18,6 +29,9 @@ from Functions.add import add_gift_card
 from Functions.print_info import print_info
 from Functions.use_portion import use_portion
 from Functions.remove import gift_card_used, remove_gift_card
+
+# --- Google config/sheet service ---
+from Functions.sheet_service import load_config, get_google_sheet
 
 
 # ------------------------------------------------------------
@@ -120,27 +134,27 @@ def expiry_from_code(code: str) -> Optional[date]:
         return None
 
 
-def fallback_expiry_from_added_date(date_added_str: str) -> Optional[date]:
+def fallback_expiry_from_added_date(date_added_str: str, fallback_days: int) -> Optional[date]:
     """
     Ако кодът не е по шаблон (пример CRDEMO0001),
-    смятаме expiry от дата_добавяне + 365 дни.
+    смятаме expiry от дата_добавяне + fallback_days.
     """
     d = parse_bg_date(date_added_str)
     if not d:
         return None
-    return d + timedelta(days=365)
+    return d + timedelta(days=fallback_days)
 
 
-def get_expiry(code: str, date_added_str: str) -> Optional[date]:
-    """Първо опитваме expiry от кода. Ако няма — fallback от дата + 365."""
+def get_expiry(code: str, date_added_str: str, fallback_days: int) -> Optional[date]:
+    """Първо опитваме expiry от кода. Ако няма — fallback от дата + fallback_days."""
     exp = expiry_from_code(code)
     if exp:
         return exp
-    return fallback_expiry_from_added_date(date_added_str)
+    return fallback_expiry_from_added_date(date_added_str, fallback_days)
 
 
-def is_expired(code: str, date_added_str: str) -> bool:
-    exp = get_expiry(code, date_added_str)
+def is_expired(code: str, date_added_str: str, fallback_days: int) -> bool:
+    exp = get_expiry(code, date_added_str, fallback_days)
     return exp is not None and date.today() > exp
 
 
@@ -150,7 +164,7 @@ def fmt_dd_mm_yy(d: Optional[date]) -> str:
     return d.strftime("%d-%m-%y")
 
 
-def row_status(row: List) -> str:
+def row_status(row: List, fallback_days: int) -> str:
     """
     Колони:
       1 code
@@ -158,12 +172,6 @@ def row_status(row: List) -> str:
       3 amount/balance
       4 name
       5 used_date
-
-    Статуси:
-      - ИЗПОЛЗВАНА: ако има used_date (колона 5)
-      - ИЗЧЕРПАНА: ако баланс <= 0
-      - ИЗТЕКЛА: ако expiry (code или fallback) < днес
-      - АКТИВНА: иначе
     """
     used = str(row[4]).strip() if len(row) >= 5 else ""
     if used:
@@ -177,7 +185,7 @@ def row_status(row: List) -> str:
 
     code = str(row[0]).strip() if len(row) >= 1 else ""
     date_added = str(row[1]).strip() if len(row) >= 2 else ""
-    if is_expired(code, date_added):
+    if is_expired(code, date_added, fallback_days):
         return "ИЗТЕКЛА"
 
     return "АКТИВНА"
@@ -247,8 +255,16 @@ class GiftCardUI(tk.Tk):
         self.geometry("1200x760")
         self.minsize(1000, 640)
 
-        # Опция A: локален SheetStub (по-късно ще стане Google sheet)
-        self.sheet = SheetStub()
+        # ✅ ВРЪЗКА към config.json + Google Sheet
+        self.config_data = load_config("config.json")
+        self.fallback_days = int(self.config_data.get("expiry_days_fallback", 365))
+        self.has_header_row = bool(self.config_data.get("has_header_row", True))
+
+        mode = str(self.config_data.get("mode", "stub")).lower()
+        if mode == "google":
+            self.sheet = get_google_sheet(self.config_data)
+        else:
+            self.sheet = SheetStub()
 
         # Панел "Информация"
         self.var_msg = tk.StringVar(value="Готово.")
@@ -275,7 +291,10 @@ class GiftCardUI(tk.Tk):
         self._build_menu()
         self._build_layout()
 
-        self._seed_demo()
+        # demo seed само за stub режим
+        if isinstance(self.sheet, SheetStub):
+            self._seed_demo()
+
         self.refresh_results()
 
     # ---------------- UI build ----------------
@@ -342,7 +361,7 @@ class GiftCardUI(tk.Tk):
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
 
-        ttk.Label(header, text="Резултaти").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text="Резултати").grid(row=0, column=0, sticky="w")
 
         ttk.Entry(header, textvariable=self.var_search).grid(row=0, column=1, sticky="ew", padx=(10, 6))
         ttk.Button(header, text="Обнови", command=self.refresh_results).grid(row=0, column=2)
@@ -462,11 +481,12 @@ class GiftCardUI(tk.Tk):
         self.log.configure(state="disabled")
 
     def about(self):
+        mode = str(self.config_data.get("mode", "stub"))
         messagebox.showinfo(
             "За програмата",
-            "Управление на подаръчни карти (тестов режим)\n\n"
-            "В момента работи с локален SheetStub.\n"
-            "Следваща стъпка: включване на Google Sheets."
+            "Управление на подаръчни карти\n\n"
+            f"Режим: {mode}\n"
+            "Данни: Google Sheet (ако mode=google) или локален тест (mode=stub)."
         )
 
     def clear_search(self):
@@ -495,7 +515,7 @@ class GiftCardUI(tk.Tk):
         used_date = str(self.sheet.cell(row, 5).value).strip()
         date_added = str(self.sheet.cell(row, 2).value).strip()
 
-        exp = get_expiry(code, date_added)
+        exp = get_expiry(code, date_added, self.fallback_days)
         expired = exp is not None and date.today() > exp
 
         self.var_balance.set("—" if bal is None else f"{bal:.2f}")
@@ -508,7 +528,7 @@ class GiftCardUI(tk.Tk):
             self.sheet.cell(row, 3).value,
             self.sheet.cell(row, 4).value,
             self.sheet.cell(row, 5).value,
-        ])
+        ], self.fallback_days)
         self.var_status.set(status)
 
         if used_date or (bal is not None and bal <= 0) or expired:
@@ -597,7 +617,7 @@ class GiftCardUI(tk.Tk):
         if cell:
             date_added = str(self.sheet.cell(cell.row, 2).value).strip()
 
-        if is_expired(code, date_added):
+        if is_expired(code, date_added, self.fallback_days):
             messagebox.showerror("Изтекла карта", "Тази подаръчна карта е изтекла и не може да се използва.")
             return
 
@@ -656,12 +676,25 @@ class GiftCardUI(tk.Tk):
         self.update_info_from_code(code)
 
     # ---------------- table ----------------
+    def _get_rows_any_sheet(self) -> List[List]:
+        # Google worksheet -> get_all_values()
+        if hasattr(self.sheet, "get_all_values"):
+            rows = self.sheet.get_all_values()
+        else:
+            rows = self.sheet.get_all_rows()
+
+        if self.has_header_row and rows:
+            rows = rows[1:]
+        return rows
+
     def refresh_results(self):
         for iid in self.table.get_children():
             self.table.delete(iid)
 
         q = self.var_search.get().strip().lower()
-        for row in self.sheet.get_all_rows():
+        rows = self._get_rows_any_sheet()
+
+        for row in rows:
             r = list(row)
             while len(r) < 5:
                 r.append("")
@@ -671,9 +704,9 @@ class GiftCardUI(tk.Tk):
             amount = str(r[2]).strip()
             name = str(r[3]).strip()
             used = str(r[4]).strip()
-            status = row_status(r)
+            status = row_status(r, self.fallback_days)
 
-            exp = get_expiry(code, date_added)
+            exp = get_expiry(code, date_added, self.fallback_days)
             exp_str = fmt_dd_mm_yy(exp)
 
             blob = f"{code} {date_added} {exp_str} {amount} {name} {used} {status}".lower()
@@ -702,7 +735,6 @@ class GiftCardUI(tk.Tk):
         if not vals:
             return
 
-        # code, date, expiry, amount, name, used, status
         code = str(vals[0]).strip()
         name = str(vals[4]).strip()
 
@@ -725,19 +757,21 @@ class GiftCardUI(tk.Tk):
         if not path:
             return
 
+        rows = self._get_rows_any_sheet()
+
         try:
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["code", "date_added", "expiry", "amount", "name", "used_date", "status"])
-                for row in self.sheet.get_all_rows():
+                for row in rows:
                     r = list(row)
                     while len(r) < 5:
                         r.append("")
                     code = str(r[0]).strip()
                     date_added = str(r[1]).strip()
-                    exp = get_expiry(code, date_added)
+                    exp = get_expiry(code, date_added, self.fallback_days)
                     exp_str = fmt_dd_mm_yy(exp)
-                    w.writerow([r[0], r[1], exp_str, r[2], r[3], r[4], row_status(r)])
+                    w.writerow([r[0], r[1], exp_str, r[2], r[3], r[4], row_status(r, self.fallback_days)])
         except Exception as e:
             messagebox.showerror("Грешка", str(e))
             return

@@ -1,0 +1,8 @@
+{
+  "mode": "google",
+  "credentials_file": "credentials.json",
+  "spreadsheet_id": "1wSvhbZvTPGu7xLG-TwWBaO6EeDbkTRyBOHQAcXum7U8",
+  "worksheet_name": "Gift-Cards",
+  "expiry_days_fallback": 365,
+  "has_header_row": true
+}
